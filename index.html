@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Panel de Control de Guías</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+    <!-- Iconos de Heroicons -->
+    <script src="https://cdn.jsdelivr.net/npm/heroicons@latest/dist/heroicons.min.js"></script>
+    <!-- Importar bibliotecas de Firebase para la base de datos -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, updateDoc, getDoc, getDocs, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Establecer el nivel de registro de Firebase en 'debug'
+        setLogLevel('debug');
+
+        // Variables globales proporcionadas por el entorno
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // Referencias a los elementos del DOM
+        const inputFile = document.getElementById('inputFile');
+        const tablaGuiasBody = document.querySelector("#tablaGuias tbody");
+        const tablaGeneradasBody = document.querySelector("#tablaGeneradas tbody");
+        const messageBox = document.getElementById('messageBox');
+        const userIdSpan = document.getElementById('userIdSpan');
+        const exportButton = document.getElementById('exportButton');
+        const loadingOverlay = document.getElementById('loadingOverlay');
+
+        let db;
+        let auth;
+        let userId = '';
+
+        /**
+         * Muestra un mensaje temporal en la pantalla.
+         * @param {string} message El texto del mensaje.
+         */
+        function showMessage(message) {
+            messageBox.innerText = message;
+            messageBox.classList.add('show');
+            setTimeout(() => {
+                messageBox.classList.remove('show');
+            }, 3000);
+        }
+
+        /**
+         * Muestra u oculta la pantalla de carga.
+         * @param {boolean} show Si se debe mostrar la pantalla de carga.
+         */
+        function toggleLoading(show) {
+            loadingOverlay.classList.toggle('hidden', !show);
+        }
+
+        /**
+         * Inicializa Firebase y maneja la autenticación.
+         */
+        async function initializeFirebase() {
+            try {
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Autenticar al usuario de forma anónima o con el token proporcionado
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // Esperar a que la autenticación esté lista
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        userIdSpan.textContent = `ID de Usuario: ${userId}`;
+                        setupRealtimeListener();
+                    } else {
+                        // Manejar el caso de que el usuario no esté autenticado
+                        console.log("No hay usuario autenticado.");
+                    }
+                });
+            } catch (error) {
+                console.error("Error al inicializar Firebase:", error);
+                showMessage("Error al conectar con la base de datos.");
+            }
+        }
+
+        /**
+         * Configura el listener en tiempo real de Firestore.
+         */
+        function setupRealtimeListener() {
+            const guiasCollection = collection(db, `artifacts/${appId}/users/${userId}/guias`);
+            const q = query(guiasCollection);
+
+            onSnapshot(q, (querySnapshot) => {
+                const guiasPendientes = [];
+                const guiasGeneradas = [];
+
+                // Limpiar tablas para volver a renderizar
+                tablaGuiasBody.innerHTML = '';
+                tablaGeneradasBody.innerHTML = '';
+
+                querySnapshot.forEach((doc) => {
+                    const data = doc.data();
+                    const guia = data.guia;
+                    const fecha = new Date(data.fechaCompromiso.toDate());
+                    const estado = data.estado;
+                    const clase = estado === 'generado' ? 'generado' : (fecha < new Date() ? 'pendiente' : 'atiempo');
+
+                    const newRow = document.createElement('tr');
+                    newRow.className = `transition-all duration-300 ${clase === 'pendiente' ? 'bg-red-50 hover:bg-red-100' : clase === 'generado' ? 'bg-green-50 hover:bg-green-100' : 'bg-blue-50 hover:bg-blue-100'}`;
+                    newRow.innerHTML = `
+                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">${guia}</td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${fecha.toLocaleDateString()}</td>
+                        <td class="estado px-6 py-4 whitespace-nowrap text-sm text-gray-500">${estado === 'generado' ? 'Reporte generado' : (clase === 'pendiente' ? 'Pendiente de reporte' : 'A tiempo')}</td>
+                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium">
+                            ${estado !== 'generado' ?
+                                `<button onclick="window.generarReporte('${guia}')" class="bg-gradient-to-r from-blue-500 to-blue-600 hover:from-blue-600 hover:to-blue-700 text-white font-bold py-2 px-4 rounded-full text-xs shadow-lg transform hover:scale-105 transition-all duration-200">
+                                    Generar Reporte
+                                </button>` :
+                                `-`
+                            }
+                        </td>
+                    `;
+
+                    if (estado === 'generado') {
+                        guiasGeneradas.push(newRow);
+                    } else {
+                        guiasPendientes.push(newRow);
+                    }
+                });
+                
+                // Ordenar las guías pendientes/a tiempo por fecha
+                guiasPendientes.sort((a,b) => {
+                    const dateA = new Date(a.cells[1].textContent.split('/').reverse().join('-'));
+                    const dateB = new Date(b.cells[1].textContent.split('/').reverse().join('-'));
+                    return dateA - dateB;
+                });
+                
+                guiasPendientes.forEach(row => tablaGuiasBody.appendChild(row));
+                guiasGeneradas.forEach(row => tablaGeneradasBody.appendChild(row));
+            });
+        }
+
+        /**
+         * Lee el archivo Excel seleccionado y sube los datos a Firestore.
+         * @param {Event} e El evento de cambio del input de archivo.
+         */
+        async function leerExcel(e) {
+            const archivo = e.target.files[0];
+            if (!archivo || !userId) return;
+
+            toggleLoading(true);
+
+            const reader = new FileReader();
+            reader.onload = async function(event) {
+                try {
+                    const data = new Uint8Array(event.target.result);
+                    const workbook = XLSX.read(data, { type: 'array' });
+                    const primeraHoja = workbook.SheetNames[0];
+                    const hoja = workbook.Sheets[primeraHoja];
+
+                    // Leer los datos en su formato "crudo" para evitar problemas de formato
+                    const json = XLSX.utils.sheet_to_json(hoja, { header: 1, raw: true });
+
+                    // Limpiar las colecciones existentes antes de subir nuevas guías
+                    const guiasCollection = collection(db, `artifacts/${appId}/users/${userId}/guias`);
+                    const querySnapshot = await getDocs(query(guiasCollection));
+                    querySnapshot.forEach(async (doc) => {
+                         await deleteDoc(doc.ref);
+                    });
+                    
+                    let guiasCargadas = 0;
+
+                    // Asumimos que la columna A (índice 0) es la Guía y B (índice 1) es la Fecha
+                    for (const fila of json.slice(1)) {
+                        const guia = fila[0];
+                        const fechaValor = fila[1];
+                        let fecha = null;
+                        
+                        console.log(`[Depuración] Procesando guía: ${guia}, Valor de fecha: ${fechaValor}, Tipo: ${typeof fechaValor}`);
+
+                        if (typeof fechaValor === 'number') {
+                             fecha = new Date(Math.round((fechaValor - 25569) * 86400 * 1000));
+                        } else if (typeof fechaValor === 'string') {
+                            const match = fechaValor.match(/^(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})$/);
+                            if (match) {
+                                const day = parseInt(match[1], 10);
+                                const month = parseInt(match[2], 10);
+                                const year = parseInt(match[3], 10);
+                                fecha = new Date(year, month - 1, day);
+                            } else {
+                                const yyyymmdd_match = fechaValor.match(/^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})$/);
+                                if (yyyymmdd_match) {
+                                    const year = parseInt(yyyymmdd_match[1], 10);
+                                    const month = parseInt(yyyymmdd_match[2], 10);
+                                    const day = parseInt(yyyymmdd_match[3], 10);
+                                    fecha = new Date(year, month - 1, day);
+                                }
+                            }
+                        }
+
+                        if (!guia || !fecha || isNaN(fecha.getTime())) {
+                            console.log(`[Error de datos] Fila saltada: Guía '${guia}' con fecha inválida: '${fechaValor}'`);
+                            continue;
+                        }
+
+                        const hoy = new Date();
+                        hoy.setHours(0, 0, 0, 0);
+
+                        const estado = fecha < hoy ? "pendiente" : "atiempo";
+                        const guiaDocRef = doc(db, `artifacts/${appId}/users/${userId}/guias`, guia);
+
+                        await setDoc(guiaDocRef, {
+                            guia: guia,
+                            fechaCompromiso: fecha,
+                            estado: estado,
+                            fechaReporteGenerado: null
+                        });
+                        guiasCargadas++;
+                    }
+                    showMessage(`Archivo cargado. Se guardaron ${guiasCargadas} guías.`);
+                } catch (error) {
+                    console.error("Error al procesar el archivo Excel:", error);
+                    showMessage("Error al procesar el archivo. Asegúrate de que es un archivo Excel válido.");
+                } finally {
+                    toggleLoading(false);
+                }
+            };
+            reader.readAsArrayBuffer(archivo);
+        }
+
+        /**
+         * Copia el número de guía al portapapeles, abre la página de rastreo y actualiza el estado en Firestore.
+         * @param {string} guia El número de guía a procesar.
+         */
+        window.generarReporte = async function(guia) {
+            navigator.clipboard.writeText(guia)
+                .then(() => {
+                    showMessage("¡Número de guía copiado!");
+                })
+                .catch(err => {
+                    console.error('Error al copiar el texto: ', err);
+                    showMessage("Error al copiar. Por favor, copia manualmente.");
+                });
+
+            window.open("https://www.estafeta.com/rastrear-envio", "_blank");
+
+            if (userId) {
+                const guiaDocRef = doc(db, `artifacts/${appId}/users/${userId}/guias`, guia);
+                await updateDoc(guiaDocRef, {
+                    estado: 'generado',
+                    fechaReporteGenerado: new Date()
+                });
+            }
+        }
+        
+        /**
+         * Exporta las guías con reportes generados a un archivo Excel.
+         */
+        window.exportarReportesGenerados = async function() {
+            if (!userId) {
+                showMessage("Usuario no autenticado. No se puede exportar.");
+                return;
+            }
+
+            toggleLoading(true);
+
+            const guiasCollection = collection(db, `artifacts/${appId}/users/${userId}/guias`);
+            const q = query(guiasCollection);
+            const querySnapshot = await getDocs(q);
+
+            const dataToExport = [];
+            querySnapshot.forEach((doc) => {
+                const data = doc.data();
+                if (data.estado === 'generado') {
+                    dataToExport.push({
+                        "Número de Guía": data.guia,
+                        "Fecha Compromiso": new Date(data.fechaCompromiso.toDate()).toLocaleDateString(),
+                        "Fecha de Reporte": new Date(data.fechaReporteGenerado.toDate()).toLocaleString()
+                    });
+                }
+            });
+
+            if (dataToExport.length === 0) {
+                showMessage("No hay reportes generados para exportar.");
+                toggleLoading(false);
+                return;
+            }
+
+            const worksheet = XLSX.utils.json_to_sheet(dataToExport);
+            const workbook = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(workbook, worksheet, "Reportes Generados");
+            XLSX.writeFile(workbook, `Reportes_Generados_${new Date().toISOString().slice(0, 10)}.xlsx`);
+            showMessage(`Se exportaron ${dataToExport.length} reportes.`);
+            toggleLoading(false);
+        }
+
+        // Event listener para cuando se selecciona un archivo
+        inputFile.addEventListener('change', leerExcel, false);
+        exportButton.addEventListener('click', exportarReportesGenerados, false);
+
+        // Inicializar la aplicación cuando la página esté cargada
+        window.onload = initializeFirebase;
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background: linear-gradient(135deg, #f0f4f8 0%, #d9e2ec 100%);
+        }
+
+        #messageBox {
+            position: fixed;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 1000;
+            padding: 1rem 2rem;
+            border-radius: 9999px;
+            background-color: #1f2937;
+            color: white;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            opacity: 0;
+            transition: opacity 0.3s ease-in-out;
+        }
+
+        #messageBox.show {
+            opacity: 1;
+        }
+
+        .pendiente {
+            background-color: #fef2f2;
+        }
+        
+        .atiempo {
+            background-color: #eff6ff;
+        }
+
+        .generado {
+            background-color: #ecfdf5;
+        }
+        
+        table tbody tr:hover {
+            background-color: #f3f4f6;
+        }
+
+        .shadow-lg {
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+
+        .loading-spinner {
+            border: 4px solid rgba(255, 255, 255, 0.3);
+            border-top: 4px solid white;
+            border-radius: 50%;
+            width: 24px;
+            height: 24px;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+
+        .icon-lg {
+            width: 28px;
+            height: 28px;
+            display: inline-block;
+            vertical-align: middle;
+            margin-right: 8px;
+        }
+    </style>
+</head>
+<body class="p-4 sm:p-8 flex flex-col items-center justify-center min-h-screen">
+    <div class="text-center text-gray-500 text-sm mb-4">
+        Desarrollado por <b>Alan Fernando Ramos</b>
+    </div>
+    <div class="bg-white p-6 sm:p-8 rounded-2xl shadow-xl max-w-4xl w-full border border-gray-200">
+        <h1 class="text-3xl font-extrabold mb-2 text-center text-gray-800">
+            Panel de Guías de Seguimiento
+        </h1>
+        <p id="userIdSpan" class="text-xs text-gray-400 mb-6 text-center"></p>
+
+        <div class="flex flex-col sm:flex-row gap-4 mb-6 items-center justify-between">
+            <div class="w-full sm:w-1/2">
+                <label for="inputFile" class="block text-gray-700 font-medium mb-2">Subir archivo de guías (.xlsx):</label>
+                <input type="file" id="inputFile" accept=".xlsx,.xls" class="block w-full text-sm text-gray-900 border border-gray-300 rounded-lg cursor-pointer bg-gray-50 focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            </div>
+            <button id="exportButton" class="w-full sm:w-1/2 bg-gradient-to-r from-red-500 to-red-600 hover:from-red-600 hover:to-red-700 text-white font-bold py-2 px-4 rounded-md text-xs shadow-md transform hover:scale-105 transition-all duration-200 flex items-center justify-center">
+                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5 mr-2">
+                    <path fill-rule="evenodd" d="M12 2.25a.75.75 0 01.75.75v11.69l3.22-3.22a.75.75 0 111.06 1.06l-4.5 4.5a.75.75 0 01-1.06 0l-4.5-4.5a.75.75 0 111.06-1.06l3.22 3.22V3a.75.75 0 01.75-.75zM8.25 18a.75.75 0 01.75.75v1.5a.75.75 0 01-1.5 0v-1.5a.75.75 0 01.75-.75zM12 18a.75.75 0 01.75.75v1.5a.75.75 0 01-1.5 0v-1.5a.75.75 0 01.75-.75zM15.75 18a.75.75 0 01.75.75v1.5a.75.75 0 01-1.5 0v-1.5a.75.75 0 01.75-.75z" clip-rule="evenodd" />
+                </svg>
+                Exportar Reportes
+            </button>
+        </div>
+
+        <div id="messageBox" class="rounded-full"></div>
+
+        <!-- Capa de carga para dar feedback al usuario -->
+        <div id="loadingOverlay" class="fixed inset-0 bg-black bg-opacity-30 flex items-center justify-center hidden">
+            <div class="loading-spinner"></div>
+        </div>
+
+        <!-- Tabla para guías pendientes -->
+        <h2 class="text-2xl font-bold mb-4 mt-8 text-gray-700 flex items-center">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-6 h-6 mr-2 text-blue-500">
+                <path fill-rule="evenodd" d="M5.25 2.25a3 3 0 00-3 3v4.316A3.033 3.033 0 003 9.75v10.5a3 3 0 003 3h12a3 3 0 003-3v-4.316a3.033 3.033 0 00.75-1.078V5.25a3 3 0 00-3-3H5.25zm.75 7.5a1.5 1.5 0 011.5-1.5h1.5a1.5 1.5 0 011.5 1.5v1.5a1.5 1.5 0 01-1.5 1.5h-1.5a1.5 1.5 0 01-1.5-1.5v-1.5zM12 9.75a1.5 1.5 0 011.5-1.5h1.5a1.5 1.5 0 011.5 1.5v1.5a1.5 1.5 0 01-1.5 1.5h-1.5a1.5 1.5 0 01-1.5-1.5v-1.5zM6.75 16.5a1.5 1.5 0 00-1.5 1.5v.75a.75.75 0 01-1.5 0v-.75a3 3 0 013-3h1.5a.75.75 0 010 1.5h-1.5zM12 16.5a1.5 1.5 0 00-1.5 1.5v.75a.75.75 0 01-1.5 0v-.75a3 3 0 013-3h1.5a.75.75 0 010 1.5h-1.5zM18.75 16.5a1.5 1.5 0 00-1.5 1.5v.75a.75.75 0 01-1.5 0v-.75a3 3 0 013-3h1.5a.75.75 0 010 1.5h-1.5z" clip-rule="evenodd" />
+            </svg>
+            Guías Pendientes
+        </h2>
+        <div class="overflow-x-auto overflow-y-auto max-h-96 rounded-lg shadow-lg border border-gray-200">
+            <table id="tablaGuias" class="min-w-full divide-y divide-gray-200">
+                <thead class="bg-gray-100">
+                    <tr>
+                        <th class="px-6 py-3 text-center text-xs font-semibold text-gray-600 uppercase tracking-wider rounded-tl-lg">Número de Guía</th>
+                        <th class="px-6 py-3 text-center text-xs font-semibold text-gray-600 uppercase tracking-wider">Fecha Compromiso</th>
+                        <th class="px-6 py-3 text-center text-xs font-semibold text-gray-600 uppercase tracking-wider">Estado</th>
+                        <th class="px-6 py-3 text-center text-xs font-semibold text-gray-600 uppercase tracking-wider rounded-tr-lg">Acción</th>
+                    </tr>
+                </thead>
+                <tbody class="bg-white divide-y divide-gray-200 text-center"></tbody>
+            </table>
+        </div>
+
+        <!-- Tabla para guías con reporte generado -->
+        <h2 class="text-2xl font-bold mb-4 mt-8 text-gray-700 flex items-center">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-6 h-6 mr-2 text-green-500">
+                <path fill-rule="evenodd" d="M19.927 8.019c.683.324 1.187 1.054 1.187 2.115v5.183c0 2.112-1.698 3.819-3.811 3.819h-10.5c-2.113 0-3.811-1.707-3.811-3.819v-5.183c0-1.06.504-1.79 1.187-2.115 1.252-.593 2.503-.941 3.753-1.047A3.593 3.593 0 0112 4.5c.898 0 1.76.26 2.503.734 1.25-.106 2.501-.454 3.753-1.047zM9 13.5a1.5 1.5 0 10-3 0 1.5 1.5 0 003 0zm6 0a1.5 1.5 0 10-3 0 1.5 1.5 0 003 0z" clip-rule="evenodd" />
+            </svg>
+            Guías con Reporte Generado
+        </h2>
+        <div class="overflow-x-auto overflow-y-auto max-h-96 rounded-lg shadow-lg border border-gray-200">
+            <table id="tablaGeneradas" class="min-w-full divide-y divide-gray-200">
+                <thead class="bg-gray-100">
+                    <tr>
+                        <th class="px-6 py-3 text-center text-xs font-semibold text-gray-600 uppercase tracking-wider rounded-tl-lg">Número de Guía</th>
+                        <th class="px-6 py-3 text-center text-xs font-semibold text-gray-600 uppercase tracking-wider">Fecha Compromiso</th>
+                        <th class="px-6 py-3 text-center text-xs font-semibold text-gray-600 uppercase tracking-wider rounded-tr-lg">Estado</th>
+                    </tr>
+                </thead>
+                <tbody class="bg-white divide-y divide-gray-200 text-center"></tbody>
+            </table>
+        </div>
+    </div>
+</body>
+</html>
